@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
+//dest,拷到哪里 src:从哪里拷  n:拷几位
 void *my_memcpy(void *dest,const void *src,size_t n )
 {
    if(dest==NULL||src==NULL)

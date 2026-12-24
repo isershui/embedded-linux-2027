@@ -3,3 +3,6 @@
 *.out
 warmup
 calc_app
+core*
+day02/my_memmove
+day02/heap_demo
