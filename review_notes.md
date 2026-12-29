@@ -576,3 +576,59 @@ man 2 open         # 查 Linux 系统调用手册（2 代表系统调用，按 q
   }
   dispatch(1, 26.5, on_log);                                      // 4. 传函数名（不加括号）
   ```
+
+### 【Day 4 完整骨架卡】Linux 无缓冲文件 IO（`open/read/write/close/lseek/ioctl`）
+- **5 大系统调用返回值与权限速查表**（`fd` 默认占用 `0` stdin / `1` stdout / `2` stderr，自开从 `3` 起）：
+  | 系统调用 | 返回类型 | 成功返回值 | 失败返回值 | 核心注意事项 |
+  |---|---|---|---|---|
+  | `open(path, flags[, mode])` | `int` | `>= 0`（文件描述符 `fd`） | `-1` | 带 `O_CREAT` 必传八进制权限（`0644` 普通文件 / `0755` 可执行） |
+  | `read(fd, buf, count)` | `ssize_t` | `> 0` 实际字节 / **`0` EOF** | `-1` | 唯一 EOF 标准是 `== 0`；绝不能用 `< count` 判读完；防 `EINTR` |
+  | `write(fd, buf, count)` | `ssize_t` | `>= 0` 实际写入字节 | `-1` | 可能发生短写（Short Write），工程必须用 `write_all` 循环写满 |
+  | `lseek(fd, offset, whence)` | `off_t` | 移动后新偏移量 | `(off_t)-1` | `SEEK_SET`/`SEEK_CUR`/`SEEK_END`（流式设备串口/Socket 报 `ESPIPE`） |
+  | `close(fd)` / `ioctl(fd, req, ...)` | `int` | `0`（或驱动约定非负） | `-1` | 出错分支必回滚 `close` 防 `fd` 泄漏；`ioctl` 用于 I2C/串口等硬件控制 |
+- **防短写 `write_all` + `EINTR` 重试核心骨架**（`buf` 判空 → 强转 `const unsigned char *` → 循环补齐剩余字节）：
+  ```c
+  static ssize_t write_all(int fd, const void *buf, size_t count) {
+      if (buf == NULL) { return -1; }
+      const unsigned char *p = (const unsigned char *)buf;
+      size_t total = 0;
+      while (total < count) {
+          ssize_t n = write(fd, p + total, count - total);
+          if (n < 0) { if (errno == EINTR) { continue; } return -1; }
+          if (n == 0) { return -1; }
+          total += (size_t)n;
+      }
+      return (ssize_t)total;
+  }
+  ```
+- **4KB 缓冲安全拷贝核心骨架**（打开失败回滚 `close` + `read == 0` 退循环 + `write_all` 传实际读到的 `bytes_read`）：
+  ```c
+  int src_fd = open(argv[1], O_RDONLY);
+  if (src_fd < 0) { perror("open src"); return 1; }
+  int dst_fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (dst_fd < 0) { perror("open dst"); close(src_fd); return 1; } // 失败必回滚防 fd 泄漏
+
+  unsigned char buf[4096];
+  while (1) {
+      ssize_t n = read(src_fd, buf, sizeof(buf));
+      if (n == 0) { break; }                                       // 唯一 EOF 判定
+      if (n < 0) { if (errno == EINTR) { continue; } perror("read"); break; }
+      if (write_all(dst_fd, buf, (size_t)n) < 0) { perror("write"); break; }
+  }
+  close(src_fd); close(dst_fd);
+  ```
+- **`lseek` 定长二进制结构体随机定位 & 第 4 周香橙派硬件对接骨架**：
+  ```c
+  // ① 二进制定长结构体落盘 + O(1) 定位（跨平台存储需统一字节序）
+  write(fd, logs, sizeof(logs));                                   // 整块落盘
+  off_t size = lseek(fd, 0, SEEK_END);                             // 一行测大小（游标停末尾！）
+  lseek(fd, (off_t)(1 * sizeof(SensorRecord)), SEEK_SET);          // 瞬移到下标 1
+  read(fd, &rec, sizeof(rec));                                     // 精准读出 1 条
+
+  // ② 第 4 周香橙派 I2C/串口 5 行同源骨架（总线号与芯片地址上板前以 i2cdetect & Datasheet 核对）
+  int fd = open("/dev/i2c-X", O_RDWR);
+  ioctl(fd, I2C_SLAVE, dev_addr);
+  write(fd, cmd, cmd_len);
+  read(fd, rx, rx_len);
+  close(fd);
+  ```
