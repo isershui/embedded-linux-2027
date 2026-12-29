@@ -168,6 +168,63 @@
 
 ---
 
+## 一（续三）、Day 4 高频面试必背 5 题（Linux 无缓冲文件 IO：`open/read/write/close/lseek/ioctl`）
+
+### Q16：Linux 系统调用（`open/read/write`）vs C 标准库（`fopen/fread/fwrite`）区别？为什么调硬件必须用系统调用？
+- **核心区别（必背 3 点）**：
+  1. **有无用户态缓冲区（最核心！）**：
+     - **系统调用 `open/read/write`**：**无用户态缓冲区**，每次调用直接触发用户态→内核态切换；
+     - **标准库 `fopen/fread/fwrite`**：自带**用户态缓冲区**（默认 4KB/8KB），先在用户态攒够一块再批量调系统调用，普通文件读写快，但断电/崩溃可能丢失未刷盘的缓冲数据。
+  2. **返回值不同**：`open` 返回整数文件描述符 **`fd`**（`0/1/2` 默认为 `stdin/stdout/stderr`，自开从 `3` 起）；`fopen` 返回 **`FILE *`** 结构体指针。
+  3. **可移植性**：`fopen` 跨平台（Windows/Linux 通用）；`open` 是 Linux/POSIX 专属。
+- **为什么香橙派操作 `/dev/i2c-*` 和串口必须用 `open/read/write/ioctl`？**
+  1. 硬件通信要求**实时直达驱动**，不能被标准库用户态缓冲攒着不发；
+  2. 硬件专属配置（如设置 I2C 从机地址、串口波特率）必须靠系统调用 **`ioctl(fd, request, ...)`** 完成，标准库做不到。
+
+---
+
+### Q17：`read()` 返回值为什么必须是 `ssize_t`？3 种返回值含义与“短读误判 EOF”大坑！
+- **为什么必须用 `ssize_t`（不能用 `size_t`）？**
+  - `ssize_t` 是**有符号整数**（`signed size_t`），才能表示失败时的 **`-1`**；若错用无符号 `size_t`，`-1` 会变成超大无符号正数，导致 `< 0` 永远不成立引发死循环或崩溃。
+- **3 种返回值必背**：
+  - **`> 0`**：实际读到的字节数（可能小于请求的 `count`）；
+  - **`== 0`**：读到文件末尾 **EOF（End Of File）**，说明数据全部读完；
+  - **`== -1`**：发生错误，查 `errno` / `perror`。
+- **⚠️ 致命大坑**：**绝对不能用 `bytes_read < count` 来判断是否读完！** 在串口、管道、Socket 或被信号打断时，经常出现 `0 < bytes_read < count`（短读），后面还有数据。**判断读完（EOF）的唯一标准永远是 `read(...) == 0`**！
+
+---
+
+### Q18：工业级文件/设备 IO 三大防护（短写 `write_all`、`EINTR`、防 `fd` 泄漏）
+1. **为什么要封装 `write_all` 循环（防 Short Write 短写）？**
+   - 在串口、Socket、管道或磁盘紧张时，`write(fd, buf, 4096)` 可能一次只写进去部分字节（如 `2000`）就返回；必须用 `while (total_written < count)` 不断把剩余 `count - total_written` 字节从偏移 `p + total_written` 接着写完。
+2. **遇到 `errno == EINTR` 为什么要 `continue` 重试？**
+   - `EINTR`（Error Interrupted）表示慢速阻塞系统调用（`read`/`write`/`accept`/`epoll_wait`）在等待期间被**系统信号**临时打断（注意：面试要说“被**信号**打断”，不是硬件中断），并非真正出错，重调即可。
+3. **网关连跑三天报 `Too many open files` 是什么 Bug？**
+   - **文件描述符泄漏（fd leak）**！单进程默认最多开 **1024** 个 `fd`（`ulimit -n` 查看）。常见原因是在子函数或出错分支（如打开第 2 个文件失败时）**漏写 `close(src_fd)`**，日积月累撑爆上限。
+
+---
+
+### Q19：`lseek` 三个起点与测文件大小技巧 & 为什么串口/Socket 不能 `lseek`？
+- **函数原型**：`off_t lseek(int fd, off_t offset, int whence);`（失败返回 `(off_t)-1`）。
+- **三个起点 `whence`**：
+  - `SEEK_SET`：从文件头 `0` 算起（跳到第 `k` 条定长结构体：`lseek(fd, (off_t)(k * sizeof(Record)), SEEK_SET)`）；
+  - `SEEK_CUR`：从当前内核读写游标算起；
+  - `SEEK_END`：从文件尾算起（**一行测文件总大小**：`off_t size = lseek(fd, 0, SEEK_END);`）。
+- **为什么不能对串口 `/dev/ttyUSB0`、I2C、管道、Socket 调用 `lseek`？**
+  - 它们都是**流式设备/字节流**，数据滑过去就没了，没有磁盘随机寻址能力、不能倒带重读；强行调用返回 `-1` 且 `errno == ESPIPE`。
+
+---
+
+### Q20：`0644` 权限前导 `0`、退出码 `-1` vs `1`、二进制落盘字节序隐患
+1. **为什么 `open(..., O_CREAT, 0644)` 的 `0` 不能省？**
+   - C 语言里 **`0` 开头代表八进制**，`0644` 对应权限 `rw-r--r--`（本人读写、同组/其他人只读）；去掉 `0` 会变成十进制 `644`（八进制 `01204`），创建出的文件权限全乱套！
+2. **为什么子函数出错 `return -1`，`main` 函数出错 `return 1`？**
+   - C 子函数（`open`/`read`/`write_all`）给代码自己看，`0` 和正数被正常值占满，故用负数 **`-1`** 表失败；
+   - `main` 返回给 Linux Shell（`echo $?`），退出码规范是 **`0~255` 无符号整数**（`0` 成功、`1` 失败；写 `return -1` 会被截断成 `255`）。
+3. **二进制结构体直接 `write` 落盘的隐患**：本机同架构读写没问题，但若把 `.bin` 文件拷到大端机器上读，多字节整数会错乱，跨平台存储/传输前必须统一字节序（如 `htonl`/`htons`）。
+
+---
+
 ## 二、我的真实疑问与亲手踩过的坑（按日持续沉淀）
 
 ### 【Day 1 实录】
@@ -286,6 +343,52 @@
 
 ---
 
+### 【Day 4 实录：头文件速查、双引号、`read` 游标双读与手敲排错】
+
+#### 19. 头文件要不要死背？嵌入式 6 个常客头文件 & 6 个常用 `printf` 占位符
+- **不用死背！** 忘了随时在 Linux 终端敲 `man 2 open` / `man 2 read` 顶部就有。日常混脸熟的 **6 个头文件**：
+  - `<stdio.h>`：`printf`、`fprintf`、`perror`
+  - `<unistd.h>`：`read`、`write`、`close`、`lseek`
+  - `<fcntl.h>`：`open` 及 `O_RDONLY`/`O_RDWR`/`O_CREAT`/`O_TRUNC` 宏（⚠️ **`O_CREAT` 没有字母 `E`！**）
+  - `<sys/stat.h>`：文件权限/状态定义（配合 `open` 使用）
+  - `<errno.h>`：`errno`、`EINTR`
+  - `<stdint.h>`：`uint8_t`/`int16_t`/`uint16_t`/`uint32_t`
+- **6 个高频 `printf` 占位符**：`%d`（有符号整数）｜ `%u`（无符号整数）｜ `%ld`（`long`/强转后的 `off_t`）｜ `%zu`（`size_t`） / **`%zd`（`ssize_t`）**｜ `0x%02X`/`%x`（十六进制）｜ `%.1f`（1 位小数） / `%s`（字符串）。
+
+#### 20. `"sensor_data.bin"` 为什么要加双引号？
+- 不加引号（如 `fd`、`logs`）编译器当**变量名**；加双引号 `"..."` 才是**字符串常量（`const char *`）**。`open` 第 1 参数要字符串路径，直接写死文件名必加双引号；写 `open(argv[1], ...)` 不加引号是因为 `argv[1]` 本身就是字符串指针变量。
+
+#### 21. 什么时候要判断 `errno == EINTR`？
+- 拼写是 **`EINTR`**（Error Interrupted，不是 `EINSET`）。凡是**可能长时间阻塞等数据**的系统调用（串口/Socket 的 `read`/`write`、`accept`、`epoll_wait`）必须防 `EINTR`；本地磁盘普通文件的 `open()` 是瞬间返回的，通常无需写 `EINTR` 重试。
+
+#### 22. `write(fd, logs, sizeof(logs))` 与 `return (ssize_t)total_written;` 含义
+- `write(fd, logs, sizeof(logs))`：把结构体数组 `logs` 的全部原始二进制字节（如 `3 × 8 = 24B`）直接写进 `fd`，成功返回实际写入字节数 `24`，失败返回 `-1`，用 `written != (ssize_t)sizeof(logs)` 验货。
+- `return (ssize_t)total_written;`：模仿原生 `write()` 成功返回写入总数、失败返回 `-1` 的风格；显式强转 `(ssize_t)` 是因为函数返回有符号 `ssize_t` 而计数变量是无符号 `size_t`。
+
+#### 23. Day 4 亲手踩出的 4 个经典实战坑
+1. **双 `read` 推进内核游标真坑**：`lseek` 跳到下标 `1` 后，因忘了删前面一行裸写的 `read(fd, &rec, sizeof(rec));`，下面又写了一遍 `if (read(...) != ...)`，结果第 1 次 `read` 悄悄把第 2 条（`seq=2`）读走并把内核游标推到字节 `16`，第 2 次直接读出 `seq=3`！——亲眼印证内核打开文件表的游标自动递增机制。
+2. **`return` 错放进 `while` 循环内**：`write_all` 把 `return (ssize_t)total_written;` 写进 `while` 大括号里面，导致第 1 次短写完直接退出函数，根本循环不了第 2 次！
+3. **内外双 `perror` 冲掉 `errno`**：子函数内部不要既 `perror` 又让 `main` 再 `perror`，标准库输出本身可能覆盖全局 `errno`。
+4. **忘按 `Ctrl+S` 与手误**：改完代码忘记在 VS Code 按 `Ctrl+S` 保存再 `make` 导致报旧错；写完随手 `Shift+Alt+F` 排版 + `Ctrl+S` 保存。
+
+#### 24. 网页端补充精粹（位掩码、权限算法、`perror` 对比、`argc/argv`、`ESPIPE`）
+1. **`open()` vs `read()` 一句话秒分**：`open()` 返回 `int`（**发门牌号 `fd`**，自开从 `3` 起）；`read()` 返回 `ssize_t`（**报字节数**，`>0` 实际字节、`0` EOF、`-1` 错）。
+2. **标志位 `O_WRONLY | O_CREAT | O_TRUNC` 为什么能用 `|` 拼接？**
+   - 底层是**位掩码（Bitmask）**，每个宏占不同二进制位，按位或 `|` 互不干扰；读写模式（`O_RDONLY`/`O_WRONLY`/`O_RDWR`）**必选且单选**，附加开关（`O_CREAT`/`O_TRUNC`/`O_APPEND`）按需叠加。
+3. **八进制权限速算（`r=4` 读、`w=2` 写、`x=1` 执行；位序：本人 / 同组 / 其他人）**：
+   - **`0644`（`-rw-r--r--`）**：普通文件/配置/日志（本人 `4+2=6`，其余 `4`）；
+   - **`0755`（`-rwxr-xr-x`）**：可执行程序/脚本/目录（本人 `4+2+1=7`，其余 `4+1=5`）。
+4. **`printf` vs `perror` vs `fprintf(stderr, ...)` 三者对比**：
+   - `printf` → `stdout`（有缓冲），支持 `%d/%s`，不自动翻译 `errno`；
+   - `perror` → `stderr`（无缓冲立刻显示），**自动翻译 `errno`**，不支持 `%d/%s`（⚠️ **必须紧跟在出错系统调用后**，防 `errno` 被后续调用覆盖）；
+   - `fprintf(stderr, ...)` → `stderr`（无缓冲），支持 `%d/%s`，配合 **`strerror(errno)`** 可输出带变量的精准错误日志。
+5. **`main(int argc, char *argv[])` 防段错误铁律**：`argc` = argument count（含程序名 `argv[0]`），`argv` = argument vector；**必须先校验 `argc` 再访问 `argv[1]`/`argv[2]`**，否则越界段错误。
+6. **`lseek` 副作用与 `ESPIPE` 拆词记忆**：
+   - 用 `lseek(fd, 0, SEEK_END)` 测完文件大小后，**游标停在末尾**，继续 `read()` 前必须先 `lseek(fd, 0, SEEK_SET)` 倒带回开头；
+   - **`ESPIPE`** = `E`（Error）+ `S`（Seek）+ `PIPE`（管道）= **Illegal seek（非法定位）**，对串口/I2C/管道/Socket 调 `lseek` 即触发。
+
+---
+
 ## 三、日常高频速查小抄（每天手敲，不复制）
 
 ### 1. Git 每日收工 4 步（每天亲手盲敲！）
@@ -370,3 +473,106 @@ clean:
 git restore --staged day03/   # 只把误加的文件撤出暂存区，绝不删源码
 make -C day03 clean           # 临时切进 day03 目录执行 clean 删除二进制产物
 ```
+
+### 9. Day 4 文件 IO 验证与排查 3 个高频命令
+```bash
+cmp file1 file2    # 逐字节对比两个文件（含二进制），100% 相同则静默返回 0
+ulimit -n          # 查看当前进程允许打开的最大文件描述符 fd 数量（默认通常 1024）
+man 2 open         # 查 Linux 系统调用手册（2 代表系统调用，按 q 退出；可换 read/write/lseek/ioctl）
+```
+
+---
+
+## 四、每日核心知识点与极简语法骨架卡（防遗忘全量复盘版）
+
+> **设计定位**：前三节管“面试怎么答、坑怎么避、命令怎么敲”，本节专门补齐**每天学过的所有核心语法骨架与底层模型**（每块只留 5~10 行精华），隔几周翻开 30 秒就能把当天全部手艺捡回来。
+
+### 【Day 1 完整骨架卡】GCC 编译选项 + 头文件保护 + `my_memcpy`
+- **GCC 常用参数逐词拆解**：
+  - `-Wall`：打开绝大多数常见警告；`-Wextra`：打开额外严格警告（如有符号/无符号混比）；`-Werror`：把所有警告升级为报错（零容忍）；`-g`：写入 DWARF 调试符号表（GDB / Valgrind 必备）；`-o <名>`：指定输出文件名。
+- **头文件防重复包含（Header Guard）标准写法**：
+  ```c
+  #ifndef CALC_H
+  #define CALC_H
+  int add(int a, int b);   // .h 只放函数声明、宏、结构体，绝不放函数体实现
+  #endif
+  ```
+- **`my_memcpy` 核心骨架**（入口判空 → 强转 `unsigned char *` 按 1 字节步进 → 返回原始 `dest`）：
+  ```c
+  void *my_memcpy(void *dest, const void *src, size_t n) {
+      if (dest == NULL || src == NULL) { return NULL; }
+      unsigned char *d = (unsigned char *)dest;
+      const unsigned char *s = (const unsigned char *)src;
+      for (size_t i = 0; i < n; i++) { d[i] = s[i]; }
+      return dest;
+  }
+  ```
+
+### 【Day 2 完整骨架卡】Linux 进程信号 + `my_memmove` + 嵌套动态结构体安全模板
+- **Linux 进程与信号速查表**：
+  | 操作 / 命令 | 对应信号 | 含义与工程用途 |
+  |---|---|---|
+  | `Ctrl + C` | `SIGINT` | 中断退出（C 程序可捕获做关闭文件/释放资源等优雅退出） |
+  | `Ctrl + Z` | `SIGTSTP` | 暂停挂起放后台（`fg` 拉回前台，`命令 &` 一开始就后台跑） |
+  | `kill <PID>` | `SIGTERM` | 礼貌劝退（默认信号，只认数字 PID，不认程序名） |
+  | `kill -9 <PID>` | `SIGKILL` | 内核强杀（无法被捕获忽略，进程彻底卡死时最后手段） |
+- **`my_memmove` 防重叠核心分支**：
+  ```c
+  if (d > s && d < s + n) {
+      while (n > 0) { n--; d[n] = s[n]; }   // 向右重叠：无符号 size_t 安全倒序
+  } else {
+      for (size_t i = 0; i < n; i++) { d[i] = s[i]; }
+  }
+  ```
+- **双层动态结构体创建（失败回滚）与销毁（先内后外）骨架**：
+  ```c
+  // 创建：先判入参 -> 申请外层判空 -> 申请内层失败必须 free(外层) 回滚
+  SensorNode *node = malloc(sizeof(SensorNode));
+  if (node == NULL) { return NULL; }
+  node->name = malloc(strlen(name) + 1);
+  if (node->name == NULL) { free(node); return NULL; }
+  memcpy(node->name, name, strlen(name) + 1);
+
+  // 销毁：先判空 -> 先 free 内层 -> 再 free 外层 -> 外部调用方亲自 s = NULL
+  if (node == NULL) { return; }
+  free(node->name);
+  free(node);
+  ```
+
+### 【Day 3 完整骨架卡】定宽整数 + 大小端 + 对齐打包 + 函数指针回调
+- **`<stdint.h>` 嵌入式协议定宽整数表**（做寄存器/通信帧禁用裸 `int`/`long`）：
+  | 类型 | 固定大小 | 常见嵌入式用途 |
+  |---|---|---|
+  | `uint8_t` | 1 字节 | 原始字节流数组、I2C 命令字、帧头/校验和 |
+  | `uint16_t` | 2 字节 | Modbus 单个 16 位寄存器、端口号 |
+  | `uint32_t` | 4 字节 | 32 位时间戳、IPv4 地址、20 位传感器原始值拼接 |
+  | `uint64_t` | 8 字节 | 64 位设备唯一 ID、高精度毫秒/微秒计数 |
+- **大小端双检测法 + 16 位字节翻转核心骨架**：
+  ```c
+  // ① 指针强转法
+  uint32_t x = 0x12345678;
+  const uint8_t *p = (const uint8_t *)&x;          // 小端 *p == 0x78，大端 *p == 0x12
+  // ② 联合体法（所有成员起始偏移均为 0）
+  union { uint32_t u32; uint8_t u8; } ec;
+  ec.u32 = 0x12345678;                             // 小端 ec.u8 == 0x78
+  // ③ 16 位高低字节翻转（强转和移位必须套满括号）
+  uint16_t swapped = (uint16_t)((val >> 8) | (val << 8));
+  ```
+- **结构体紧凑打包 + `offsetof` 验证骨架**：
+  ```c
+  #pragma pack(push, 1)              // 压栈保存默认对齐，临时改 1 字节零空洞
+  struct SensorFramePacked { uint8_t head; uint32_t ts; uint16_t temp; uint8_t crc; };
+  #pragma pack(pop)                  // 弹出恢复默认对齐，避免拖慢后续普通结构体
+  // 验证成员偏移（<stddef.h>），打印一律用 %zu
+  size_t off = offsetof(struct SensorFramePacked, ts);
+  ```
+- **函数指针 `typedef` 别名与回调 4 步骨架**：
+  ```c
+  typedef void (*SensorCallback)(int id, double temp);            // 1. 起回调类型别名
+  void on_log(int id, double temp) { printf("%d %.1f\n", id, temp); } // 2. 写业务函数
+  void dispatch(int id, double temp, SensorCallback cb) {         // 3. 接收并判空回调
+      if (cb == NULL) { return; }                                 //    只对指针判 NULL
+      cb(id, temp);
+  }
+  dispatch(1, 26.5, on_log);                                      // 4. 传函数名（不加括号）
+  ```
